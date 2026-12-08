@@ -1,0 +1,109 @@
+bool aTRfsH01(int atrPerH01, double &outBuffer, bool debugMode = false)
+{
+   static datetime lastUpdateTime = 0;
+   static int handle = INVALID_HANDLE;
+   static double lastBufferPts = 0.0;                                    // 🔍 FIX #2: persist last result for cache-hit path
+
+   ENUM_TIMEFRAMES tf = TFM005;  // H01 timeframe
+
+   if (diagoz) { Alert("Logx - 00.05 Check aTRfsH01 - has data/needs refresh"); }
+
+   // ============================================================
+   // ✅ MARKET DATA VALIDATION (Agnostic) - Using 'tf' not TFM00X
+   // ============================================================
+
+       fallbckPnt0       = Bkr01MinPnt * 2;                              // no ATR dependency — stays here
+       fallbckPip0       = fallbckPnt0 / bkpMpp;
+
+       // 🔍 H01DistPnt0 / H01DistPip0 moved below — derived from FINAL floored ATR
+
+
+   int availableBars     = Bars(_Symbol, tf);
+   int requiredBars      = atrPerH01 + 5;
+
+
+   if(availableBars < requiredBars)
+   {
+      if(diagoz) {Alert("[ATR H01] Need ",requiredBars," bars, have ",availableBars);}
+      return false;
+   }
+
+   datetime currentCandle = iTime(_Symbol, tf, 0);
+   if(currentCandle == 0) return false;
+
+   datetime now = TimeCurrent();
+   long tfSeconds = PeriodSeconds(tf);
+   long maxAgeSeconds = tfSeconds * 2;
+
+   if((now - currentCandle) > maxAgeSeconds)
+   {
+      if(diagoz) {Alert("[ATR H01] Data too old for ", EnumToString(tf));}
+      return false;
+   }
+
+   if(currentCandle == lastUpdateTime)
+   {
+      outBuffer = lastBufferPts;                                         // 🔍 FIX #2: always populate outBuffer on cache hit
+      return true;
+   }
+   lastUpdateTime = currentCandle;
+
+   // ============================================================
+   // ✅ ATR HANDLE CREATION (Broker-Agnostic)
+   // ============================================================
+   if(handle == INVALID_HANDLE)
+   {
+      handle = iATR(_Symbol, tf, atrPerH01);
+
+      if(handle == INVALID_HANDLE)
+      {
+         if(diagoz) {Alert("⚠ Failed to create ATR handle for ", EnumToString(tf));}
+         return false;
+      }
+   }
+
+   // ============================================================
+   // ✅ GET RAW ATR (Instrument-Agnostic)
+   // ============================================================
+   double atrValues[];
+   ArraySetAsSeries(atrValues, true);
+
+   if(CopyBuffer(handle, 0, 0, 1, atrValues) <= 0)
+   {
+      if(diagoz) {Alert("⚠ Failed to copy ATR buffer");}
+      return false;
+   }
+
+   // ============================================================
+   // ✅ ATR PROCESSING — BROKER POINTS ARE THE INTERNAL UNIT
+   // ============================================================
+
+   // 🔍 FIX #6: guard against bad pntSz00 / bad ATR value before dividing
+   if(pntSz00 <= 0.0)
+   {
+      if(diagoz) {Alert("⚠ [ATR H01] pntSz00 invalid (", pntSz00, ") - cannot convert ATR to points");}
+      return false;
+   }
+   if(!MathIsValidNumber(atrValues[0]) || atrValues[0] <= 0.0)
+   {
+      if(diagoz) {Alert("⚠ [ATR H01] Invalid ATR value: ", atrValues[0]);}
+      return false;
+   }
+
+   double rawATRPoints = atrValues[0] / pntSz00;
+
+   // 🔍 FIX #7: F is a multiplier on live ATR; V00 scales it; floor protects the product
+   double atrFactor    = MathMax(arH01_F01, arH01_F02);
+   double bufferPoints = rawATRPoints * atrFactor * arH01_V00;
+
+   // 🔍 FIX #8: floor + clamp FIRST — this is the value the trade will actually use
+   double spreadPts = g_ctx.spreadPts;
+   double atr0FlPts = MathMax(g_ctx.stopLvPts, spreadPts * 2.0);
+          bufferPoints = MathMax(bufferPoints, atr0FlPts);
+
+   const double extremeMaxPoints = 100000000.0;
+   if(bufferPoints > extremeMaxPoints)
+   {
+      Print("⚠ EXTREME ATR DETECTED (H01): ", bufferPoints, " points - Possible data error");
+      bufferPoints = extremeMaxPoints;
+   }
